@@ -8,6 +8,7 @@ import { formatTimecode } from '../VideoPreview';
 
 export const CaptionsPanel: React.FC = () => {
   const mono16k = useEditorStore((s) => s.mono16k);
+  const sourceFile = useEditorStore((s) => s.sourceFile);
   const sourceDuration = useEditorStore((s) => s.sourceDuration);
   const projectName = useEditorStore((s) => s.projectName);
   const captionLanguage = useEditorStore((s) => s.captionLanguage);
@@ -19,6 +20,7 @@ export const CaptionsPanel: React.FC = () => {
   const deleteCaptionCue = useEditorStore((s) => s.deleteCaptionCue);
   const updateCaptionStyle = useEditorStore((s) => s.updateCaptionStyle);
   const setCurrentTime = useEditorStore((s) => s.setCurrentTime);
+  const ensureAudioAnalyzed = useEditorStore((s) => s.ensureAudioAnalyzed);
 
   const clientRef = useRef<WhisperClient | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
@@ -72,9 +74,33 @@ export const CaptionsPanel: React.FC = () => {
   };
 
   const handleTranscribeCurrent = async () => {
-    if (!mono16k || isProcessing) return;
+    if (!sourceFile || isProcessing) return;
     setStandaloneAudioName(null);
-    await runTranscription(mono16k, sourceDuration);
+    let currentMono = mono16k;
+    let currentDur = sourceDuration;
+
+    if (!currentMono) {
+      setErrorMsg(null);
+      setIsProcessing(true);
+      setProgressPct(4);
+      setProgressMsg('استخراج وتطبيع مسار الصوت إلى 16kHz Mono...');
+      const ok = await ensureAudioAnalyzed();
+      if (!ok) {
+        setIsProcessing(false);
+        return;
+      }
+      const latest = useEditorStore.getState();
+      currentMono = latest.mono16k;
+      currentDur = latest.sourceDuration;
+    }
+
+    if (!currentMono) {
+      setIsProcessing(false);
+      setErrorMsg('تعذر استخراج مسار الصوت من هذا الملف');
+      return;
+    }
+
+    await runTranscription(currentMono, currentDur);
   };
 
   const handleStandaloneAudioFile = async (file: File | undefined) => {
@@ -188,7 +214,7 @@ export const CaptionsPanel: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
         <button
           type="button"
-          disabled={!mono16k || isProcessing}
+          disabled={!sourceFile || isProcessing}
           onClick={() => void handleTranscribeCurrent()}
           className="w-full min-h-[44px] rounded-xl bg-sky-500 px-3 text-xs sm:text-sm font-bold text-slate-950 flex items-center justify-center gap-2 hover:bg-sky-400 active:scale-[0.99] transition disabled:opacity-50"
         >

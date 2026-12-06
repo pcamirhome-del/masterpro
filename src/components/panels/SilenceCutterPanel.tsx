@@ -1,13 +1,24 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Scissors, CheckCircle2 } from 'lucide-react';
 import { useEditorStore } from '../../store/editorStore';
 
 export const SilenceCutterPanel: React.FC = () => {
   const doc = useEditorStore((s) => s.doc);
   const frameDbValues = useEditorStore((s) => s.frameDbValues);
+  const isAnalyzingAudio = useEditorStore((s) => s.isAnalyzingAudio);
+  const audioAnalysisProgress = useEditorStore((s) => s.audioAnalysisProgress);
+  const audioAnalysisStatusText = useEditorStore((s) => s.audioAnalysisStatusText);
   const updateSilenceSettings = useEditorStore((s) => s.updateSilenceSettings);
   const applySilenceRemoval = useEditorStore((s) => s.applySilenceRemoval);
+  const ensureAudioAnalyzed = useEditorStore((s) => s.ensureAudioAnalyzed);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Run audio decoding on demand when user opens the Silence Cutter tab
+  useEffect(() => {
+    if (!frameDbValues && !isAnalyzingAudio) {
+      void ensureAudioAnalyzed();
+    }
+  }, [frameDbValues, isAnalyzingAudio, ensureAudioAnalyzed]);
 
   const totalSilenceSec = doc.silenceSegments.reduce((sum, s) => sum + (s.end - s.start), 0);
 
@@ -38,6 +49,25 @@ export const SilenceCutterPanel: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {isAnalyzingAudio && (
+        <div className="rounded-xl border border-sky-400/25 bg-[#071128] p-3 space-y-1.5">
+          <div className="flex items-center justify-between text-xs gap-2">
+            <span className="text-sky-100 truncate">
+              {audioAnalysisStatusText || 'جاري تحليل الصوت لاكتشاف الصمت...'}
+            </span>
+            <span className="font-mono-tech text-sky-300 tabular-nums shrink-0" dir="ltr">
+              {audioAnalysisProgress}%
+            </span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+            <div
+              style={{ width: `${audioAnalysisProgress}%` }}
+              className="h-full bg-sky-400 transition-all duration-150"
+            />
+          </div>
+        </div>
+      )}
 
       {/* Threshold Slider */}
       <div className="space-y-1">
@@ -104,12 +134,16 @@ export const SilenceCutterPanel: React.FC = () => {
 
       <button
         type="button"
-        disabled={!frameDbValues || doc.silenceSegments.length === 0}
+        disabled={isAnalyzingAudio || !frameDbValues || doc.silenceSegments.length === 0}
         onClick={handleApply}
         className="w-full min-h-[48px] rounded-xl bg-sky-500 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 hover:bg-sky-400 active:scale-[0.99] transition disabled:opacity-45 disabled:cursor-not-allowed"
       >
         <Scissors className="h-4 w-4" />
-        <span>حذف جميع الفواصل الصامتة ({doc.silenceSegments.length})</span>
+        <span>
+          {isAnalyzingAudio
+            ? 'جاري تحليل الصوت...'
+            : `حذف جميع الفواصل الصامتة (${doc.silenceSegments.length})`}
+        </span>
       </button>
 
       {feedback && (

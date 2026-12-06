@@ -13,6 +13,8 @@ export const MultiTrackTimeline: React.FC = () => {
   const waveformPeaks = useEditorStore((s) => s.waveformPeaks);
   const filmstripFrames = useEditorStore((s) => s.filmstripFrames);
   const sourceDuration = useEditorStore((s) => s.sourceDuration);
+  const isAnalyzingAudio = useEditorStore((s) => s.isAnalyzingAudio);
+  const audioAnalysisProgress = useEditorStore((s) => s.audioAnalysisProgress);
 
   const setCurrentTime = useEditorStore((s) => s.setCurrentTime);
   const setIsPlaying = useEditorStore((s) => s.setIsPlaying);
@@ -21,6 +23,7 @@ export const MultiTrackTimeline: React.FC = () => {
   const setTimelineZoom = useEditorStore((s) => s.setTimelineZoom);
   const setActiveTab = useEditorStore((s) => s.setActiveTab);
   const trimClip = useEditorStore((s) => s.trimClip);
+  const ensureAudioAnalyzed = useEditorStore((s) => s.ensureAudioAnalyzed);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -339,9 +342,30 @@ export const MultiTrackTimeline: React.FC = () => {
             className="relative h-11 bg-[#071128] cursor-pointer"
           >
             <canvas ref={waveformCanvasRef} className="block h-full w-full" />
-            <span className="pointer-events-none absolute top-0.5 left-1.5 text-[10px] font-mono-tech text-sky-300/70">
-              Audio Track · MP3 Ready
-            </span>
+            {waveformPeaks.length === 0 ? (
+              <div className="absolute inset-0 flex items-center justify-start px-2">
+                {isAnalyzingAudio ? (
+                  <span className="text-[11px] text-sky-300 font-mono-tech tabular-nums">
+                    تحليل الموجة الصوتية {audioAnalysisProgress}%...
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void ensureAudioAnalyzed();
+                    }}
+                    className="rounded-md border border-sky-400/25 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
+                  >
+                    عرض الموجة الصوتية (عند الطلب)
+                  </button>
+                )}
+              </div>
+            ) : (
+              <span className="pointer-events-none absolute top-0.5 left-1.5 text-[10px] font-mono-tech text-sky-300/70">
+                Audio Track · MP3 Ready
+              </span>
+            )}
           </div>
 
           {/* Track 3: Captions Track */}

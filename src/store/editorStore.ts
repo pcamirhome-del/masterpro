@@ -145,6 +145,9 @@ interface EditorStoreState {
   isImporting: boolean;
   importProgress: number;
   importStatusText: string;
+  isAnalyzingAudio: boolean;
+  audioAnalysisProgress: number;
+  audioAnalysisStatusText: string;
   errorBanner: string | null;
 
   // Document & Undo/Redo stacks
@@ -163,6 +166,8 @@ interface EditorStoreState {
   clearError: () => void;
 
   importVideoFile: (file: File) => Promise<void>;
+  handleVideoMetadataLoaded: (width: number, height: number, duration: number) => void;
+  ensureAudioAnalyzed: () => Promise<boolean>;
   openProject: (record: ProjectRecord) => Promise<void>;
   deleteProjectById: (id: string, opfsFileName: string) => Promise<void>;
   closeActiveProject: () => void;
@@ -191,6 +196,8 @@ interface EditorStoreState {
 }
 
 let persistTimer: number | null = null;
+let activeImportToken = 0;
+let activeAudioAnalysisPromise: Promise<boolean> | null = null;
 
 function schedulePersist(getState: () => EditorStoreState) {
   if (persistTimer !== null) {
@@ -273,6 +280,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   isImporting: false,
   importProgress: 0,
   importStatusText: '',
+  isAnalyzingAudio: false,
+  audioAnalysisProgress: 0,
+  audioAnalysisStatusText: '',
   errorBanner: null,
 
   doc: createInitialDoc(0),
@@ -289,6 +299,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   clearError: () => set({ errorBanner: null }),
 
   closeActiveProject: () => {
+    activeImportToken++;
+    activeAudioAnalysisPromise = null;
     const prevUrl = get().videoBlobUrl;
     if (prevUrl) URL.revokeObjectURL(prevUrl);
     set({
@@ -303,6 +315,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       frameDbValues: null,
       mono16k: null,
       filmstripFrames: [],
+      isAnalyzingAudio: false,
+      audioAnalysisProgress: 0,
+      audioAnalysisStatusText: '',
       currentTime: 0,
       isPlaying: false,
       selectedClipId: null,
@@ -313,7 +328,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     });
   },
 
+  /**
+   * Zero-Delay Instant Import:
+   * Immediately binds URL.createObjectURL(file) to <video> (< 10ms) with zero arrayBuffer/MEMFS copy.
+   * All heavy tasks (OPFS streaming save, lightweight thumbnails) run asynchronously in the background,
+   * while heavy audio decoding (decodeAudioData) is deferred until requested by user tools.
+   */
   importVideoFile: async (file: File) => {
+    const token = ++activeImportToken;
+    activeAudioAnalysisPromise = null;
+
     const prevUrl = get().videoBlobUrl;
     if (prevUrl) URL.revokeObjectURL(prevUrl);
 
@@ -323,158 +347,260 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const isAudioFile =
       file.type.startsWith('audio/') ||
       /\.(mp3|wav|m4a|ogg|aac)$/i.test(file.name);
+    const projectName = file.name.replace(/\.[^.]+$/, '') || 'مشروع جديد';
+    const now = Date.now();
+    const initialDoc = createInitialDoc(0);
 
+    // Mount video immediately — zero spinner, zero RAM copy
     set({
-      isImporting: true,
-      importProgress: 8,
-      importStatusText: isAudioFile
-        ? 'قراءة الملف الصوتي وتجهيز الموجة...'
-        : 'قراءة أبعاد الفيديو وتوليد الصورة المصغرة...',
+      projectId: id,
+      projectName,
+      opfsFileName,
+      mimeType: file.type || (isAudioFile ? 'audio/mpeg' : 'video/mp4'),
+      fileSizeBytes: file.size,
+      sourceFile: file,
+      videoBlobUrl: blobUrl,
+      sourceWidth: 1280,
+      sourceHeight: 720,
+      sourceDuration: 0,
+      isAudioOnly: isAudioFile,
+      thumbnailDataUrl: '',
+      createdAt: now,
+      waveformPeaks: [],
+      frameDbValues: null,
+      frameStepSec: 0.02,
+      mono16k: null,
+      filmstripFrames: [],
+      isAnalyzingAudio: false,
+      audioAnalysisProgress: 0,
+      audioAnalysisStatusText: '',
+      currentTime: 0,
+      selectedClipId: null,
+      selectedCaptionId: null,
+      activeTab: isAudioFile ? 'captions' : get().activeTab,
+      doc: initialDoc,
+      past: [],
+      future: [],
+      isImporting: false,
+      importProgress: 100,
+      importStatusText: '',
       errorBanner: null,
       isPlaying: false,
     });
 
-    try {
-      const thumbMeta = isAudioFile
-        ? { dataUrl: '', width: 1280, height: 720, duration: 0 }
-        : await generateProjectWebPThumbnail(blobUrl, 0.5);
+    // Background Task 1: Stream file safely to OPFS + persist initial Dexie entry without blocking playback
+    void (async () => {
+      try {
+        await saveVideoToOPFS(opfsFileName, file);
+        if (token !== activeImportToken) return;
 
-      set({
-        importProgress: 28,
-        importStatusText: 'حفظ الملف في OPFS المحلي...',
-      });
-      await saveVideoToOPFS(opfsFileName, file);
+        let thumbDataUrl = '';
+        if (!isAudioFile) {
+          const thumbMeta = await generateProjectWebPThumbnail(blobUrl, 0.5).catch(() => null);
+          if (token !== activeImportToken) return;
+          if (thumbMeta?.dataUrl) {
+            thumbDataUrl = thumbMeta.dataUrl;
+            set({ thumbnailDataUrl: thumbDataUrl });
+          }
+        }
 
-      const audioRes = await analyzeVideoAudio(file, (pct, msg) => {
-        set({
-          importProgress: Math.round(30 + pct * 0.5),
-          importStatusText: msg,
-        });
-      });
+        const s = get();
+        if (token !== activeImportToken || s.projectId !== id) return;
+        const { totalDuration } = computeTimelineMappings(s.doc.clips);
+        const record: ProjectRecord = {
+          id,
+          name: projectName,
+          fileName: file.name,
+          opfsFileName,
+          mimeType: s.mimeType,
+          fileSizeBytes: file.size,
+          sourceWidth: s.sourceWidth,
+          sourceHeight: s.sourceHeight,
+          sourceDuration: Number(s.sourceDuration.toFixed(2)),
+          editedDuration: Number(totalDuration.toFixed(2)),
+          thumbnailDataUrl: thumbDataUrl,
+          editorState: s.doc,
+          createdAt: now,
+          updatedAt: Date.now(),
+        };
+        await saveProjectRecord(record);
+      } catch {
+        // Non-fatal background persistence error should never interrupt active editing
+      }
+    })();
+  },
 
-      const finalDuration = thumbMeta.duration > 0 ? thumbMeta.duration : audioRes.duration;
-      const initialDoc = createInitialDoc(finalDuration);
+  /**
+   * Fires instantaneously on <video onLoadedMetadata> so duration, dimensions,
+   * timeline clips, and progressive lightweight filmstrip start immediately.
+   */
+  handleVideoMetadataLoaded: (width: number, height: number, duration: number) => {
+    const state = get();
+    const safeDur = Number.isFinite(duration) && duration > 0 ? duration : state.sourceDuration;
+    const safeW = width > 0 ? width : state.sourceWidth;
+    const safeH = height > 0 ? height : state.sourceHeight;
 
-      // Compute initial silence markers so user sees silence zones immediately
-      const silenceRes = detectSilenceSegments(
-        audioRes.frameDbValues,
-        audioRes.frameStepSec,
-        finalDuration,
-        initialDoc.silenceSettings.thresholdDb,
-        initialDoc.silenceSettings.minSilenceMs,
-        initialDoc.silenceSettings.paddingMs
-      );
-      initialDoc.silenceSegments = silenceRes.silenceSegments;
+    const needsInitialClip = state.doc.clips.length === 0 && safeDur > 0;
+    const initialClip: VideoClip | null = needsInitialClip
+      ? {
+          id: crypto.randomUUID(),
+          sourceStart: 0,
+          sourceEnd: Number(safeDur.toFixed(3)),
+          speed: 1,
+          volume: 1,
+          muted: false,
+        }
+      : null;
 
-      set({
-        importProgress: 88,
-        importStatusText: isAudioFile
-          ? 'تجهيز محرر الصوت والتفريغ...'
-          : 'استخراج شريط الصور المصغرة للتايم لاين...',
-      });
-      const filmstrip = isAudioFile
-        ? []
-        : await generateTimelineFilmstrip(blobUrl, finalDuration, 14).catch(() => []);
+    set((prev) => ({
+      sourceWidth: safeW,
+      sourceHeight: safeH,
+      sourceDuration: safeDur,
+      selectedClipId: initialClip ? initialClip.id : prev.selectedClipId,
+      doc: initialClip ? { ...prev.doc, clips: [initialClip] } : prev.doc,
+    }));
 
-      const now = Date.now();
-      const record: ProjectRecord = {
-        id,
-        name: file.name.replace(/\.[^.]+$/, '') || 'مشروع جديد',
-        fileName: file.name,
-        opfsFileName,
-        mimeType: file.type || (isAudioFile ? 'audio/mpeg' : 'video/mp4'),
-        fileSizeBytes: file.size,
-        sourceWidth: thumbMeta.width,
-        sourceHeight: thumbMeta.height,
-        sourceDuration: Number(finalDuration.toFixed(2)),
-        editedDuration: Number(finalDuration.toFixed(2)),
-        thumbnailDataUrl: thumbMeta.dataUrl,
-        editorState: initialDoc,
-        createdAt: now,
-        updatedAt: now,
-      };
-      await saveProjectRecord(record);
+    schedulePersist(get);
 
-      set({
-        projectId: id,
-        projectName: record.name,
-        opfsFileName,
-        mimeType: record.mimeType,
-        fileSizeBytes: record.fileSizeBytes,
-        sourceFile: file,
-        videoBlobUrl: blobUrl,
-        sourceWidth: thumbMeta.width,
-        sourceHeight: thumbMeta.height,
-        sourceDuration: finalDuration,
-        isAudioOnly: isAudioFile,
-        thumbnailDataUrl: thumbMeta.dataUrl,
-        createdAt: now,
-        waveformPeaks: audioRes.waveformPeaks,
-        frameDbValues: audioRes.frameDbValues,
-        frameStepSec: audioRes.frameStepSec,
-        mono16k: audioRes.mono16k,
-        filmstripFrames: filmstrip,
-        currentTime: 0,
-        selectedClipId: initialDoc.clips[0]?.id ?? null,
-        selectedCaptionId: null,
-        activeTab: isAudioFile ? 'captions' : get().activeTab,
-        doc: initialDoc,
-        past: [],
-        future: [],
-        isImporting: false,
-        importProgress: 100,
-        importStatusText: '',
-      });
-    } catch (err) {
-      URL.revokeObjectURL(blobUrl);
-      await deleteVideoFromOPFS(opfsFileName).catch(() => undefined);
-      set({
-        isImporting: false,
-        importProgress: 0,
-        importStatusText: '',
-        errorBanner:
-          err instanceof Error
-            ? err.message
-            : 'تعذر استيراد الملف — تأكد من أن الصيغة مدعومة (MP4 / WebM / MOV / MP3 / WAV)',
-      });
+    // Background Task 2: Progressive lightweight mobile thumbnails (6 frames on mobile, 8 on desktop, 120px wide)
+    const { videoBlobUrl, isAudioOnly, filmstripFrames } = get();
+    if (!isAudioOnly && videoBlobUrl && safeDur > 0 && filmstripFrames.length === 0) {
+      const tokenAtStart = activeImportToken;
+      const frameCount = typeof window !== 'undefined' && window.innerWidth < 640 ? 6 : 8;
+      void generateTimelineFilmstrip(
+        videoBlobUrl,
+        safeDur,
+        frameCount,
+        (partialFrames) => {
+          if (tokenAtStart === activeImportToken) {
+            set({ filmstripFrames: partialFrames });
+          }
+        },
+        () => tokenAtStart !== activeImportToken
+      ).catch(() => undefined);
     }
   },
 
+  /**
+   * On-Demand Audio Analysis:
+   * Defers heavy AudioContext.decodeAudioData() until the user opens Silence Cutter,
+   * runs Whisper Transcription, or explicitly requests Waveform analysis.
+   */
+  ensureAudioAnalyzed: async () => {
+    const s = get();
+    if (s.frameDbValues && s.mono16k) return true;
+    if (!s.sourceFile) return false;
+    if (activeAudioAnalysisPromise) return activeAudioAnalysisPromise;
+
+    const tokenAtStart = activeImportToken;
+    const fileToDecode = s.sourceFile;
+
+    activeAudioAnalysisPromise = (async () => {
+      set({
+        isAnalyzingAudio: true,
+        audioAnalysisProgress: 5,
+        audioAnalysisStatusText: 'تحليل مسار الصوت والموجة...',
+      });
+
+      try {
+        const audioRes = await analyzeVideoAudio(fileToDecode, (pct, msg) => {
+          if (tokenAtStart === activeImportToken) {
+            set({
+              audioAnalysisProgress: pct,
+              audioAnalysisStatusText: msg,
+            });
+          }
+        });
+
+        if (tokenAtStart !== activeImportToken) return false;
+
+        const currentState = get();
+        const finalDur =
+          currentState.sourceDuration > 0 ? currentState.sourceDuration : audioRes.duration;
+        const { thresholdDb, minSilenceMs, paddingMs } = currentState.doc.silenceSettings;
+        const silenceRes = detectSilenceSegments(
+          audioRes.frameDbValues,
+          audioRes.frameStepSec,
+          finalDur,
+          thresholdDb,
+          minSilenceMs,
+          paddingMs
+        );
+
+        const needsClip = currentState.doc.clips.length === 0 && finalDur > 0;
+        const fallbackClip: VideoClip | null = needsClip
+          ? {
+              id: crypto.randomUUID(),
+              sourceStart: 0,
+              sourceEnd: Number(finalDur.toFixed(3)),
+              speed: 1,
+              volume: 1,
+              muted: false,
+            }
+          : null;
+
+        set((prev) => ({
+          sourceDuration: finalDur,
+          waveformPeaks: audioRes.waveformPeaks,
+          frameDbValues: audioRes.frameDbValues,
+          frameStepSec: audioRes.frameStepSec,
+          mono16k: audioRes.mono16k,
+          isAnalyzingAudio: false,
+          audioAnalysisProgress: 100,
+          audioAnalysisStatusText: '',
+          selectedClipId: fallbackClip ? fallbackClip.id : prev.selectedClipId,
+          doc: {
+            ...prev.doc,
+            clips: fallbackClip ? [fallbackClip] : prev.doc.clips,
+            silenceSegments: silenceRes.silenceSegments,
+          },
+        }));
+        schedulePersist(get);
+        return true;
+      } catch (err) {
+        if (tokenAtStart === activeImportToken) {
+          set({
+            isAnalyzingAudio: false,
+            audioAnalysisProgress: 0,
+            audioAnalysisStatusText: '',
+            errorBanner:
+              err instanceof Error ? err.message : 'تعذر تحليل المسار الصوتي لهذا الملف',
+          });
+        }
+        return false;
+      } finally {
+        activeAudioAnalysisPromise = null;
+      }
+    })();
+
+    return activeAudioAnalysisPromise;
+  },
+
   openProject: async (record: ProjectRecord) => {
+    const token = ++activeImportToken;
+    activeAudioAnalysisPromise = null;
     const prevUrl = get().videoBlobUrl;
     if (prevUrl) URL.revokeObjectURL(prevUrl);
 
     set({
       isImporting: true,
-      importProgress: 15,
-      importStatusText: 'استعادة الفيديو من التخزين المحلي OPFS...',
+      importProgress: 20,
+      importStatusText: 'استعادة الملف من التخزين المحلي OPFS...',
       errorBanner: null,
       isPlaying: false,
     });
 
     try {
       const blob = await loadVideoFromOPFS(record.opfsFileName);
+      if (token !== activeImportToken) return;
       if (!blob) {
-        throw new Error('لم يتم العثور على ملف الفيديو في الذاكرة المحلية (OPFS)');
+        throw new Error('لم يتم العثور على الملف في الذاكرة المحلية (OPFS)');
       }
 
       const blobUrl = URL.createObjectURL(blob);
-      const audioRes = await analyzeVideoAudio(blob, (pct, msg) => {
-        set({
-          importProgress: Math.round(20 + pct * 0.65),
-          importStatusText: msg,
-        });
-      });
-
       const isAudioFile = record.mimeType.startsWith('audio/');
-      const filmstrip = isAudioFile
-        ? []
-        : await generateTimelineFilmstrip(
-            blobUrl,
-            record.sourceDuration || audioRes.duration,
-            14
-          ).catch(() => []);
 
+      // Display video/timeline immediately without waiting for decodeAudioData or filmstrip
       set({
         projectId: record.id,
         projectName: record.name,
@@ -485,15 +611,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         videoBlobUrl: blobUrl,
         sourceWidth: record.sourceWidth,
         sourceHeight: record.sourceHeight,
-        sourceDuration: record.sourceDuration || audioRes.duration,
+        sourceDuration: record.sourceDuration,
         isAudioOnly: isAudioFile,
         thumbnailDataUrl: record.thumbnailDataUrl,
         createdAt: record.createdAt,
-        waveformPeaks: audioRes.waveformPeaks,
-        frameDbValues: audioRes.frameDbValues,
-        frameStepSec: audioRes.frameStepSec,
-        mono16k: audioRes.mono16k,
-        filmstripFrames: filmstrip,
+        waveformPeaks: [],
+        frameDbValues: null,
+        frameStepSec: 0.02,
+        mono16k: null,
+        filmstripFrames: [],
+        isAnalyzingAudio: false,
+        audioAnalysisProgress: 0,
+        audioAnalysisStatusText: '',
         currentTime: 0,
         selectedClipId: record.editorState.clips[0]?.id ?? null,
         selectedCaptionId: null,
@@ -504,6 +633,22 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         importProgress: 100,
         importStatusText: '',
       });
+
+      // Generate lightweight progressive filmstrip in background
+      if (!isAudioFile && record.sourceDuration > 0) {
+        const frameCount = typeof window !== 'undefined' && window.innerWidth < 640 ? 6 : 8;
+        void generateTimelineFilmstrip(
+          blobUrl,
+          record.sourceDuration,
+          frameCount,
+          (partialFrames) => {
+            if (token === activeImportToken) {
+              set({ filmstripFrames: partialFrames });
+            }
+          },
+          () => token !== activeImportToken
+        ).catch(() => undefined);
+      }
     } catch (err) {
       set({
         isImporting: false,
