@@ -1,13 +1,24 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Scissors, CheckCircle2 } from 'lucide-react';
 import { useEditorStore } from '../../store/editorStore';
 
 export const SilenceCutterPanel: React.FC = () => {
   const doc = useEditorStore((s) => s.doc);
+  const sourceFile = useEditorStore((s) => s.sourceFile);
   const frameDbValues = useEditorStore((s) => s.frameDbValues);
+  const isAnalyzingAudio = useEditorStore((s) => s.isAnalyzingAudio);
+  const audioAnalysisProgress = useEditorStore((s) => s.audioAnalysisProgress);
+  const audioAnalysisStatusText = useEditorStore((s) => s.audioAnalysisStatusText);
+  const ensureAudioAnalyzed = useEditorStore((s) => s.ensureAudioAnalyzed);
   const updateSilenceSettings = useEditorStore((s) => s.updateSilenceSettings);
   const applySilenceRemoval = useEditorStore((s) => s.applySilenceRemoval);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (sourceFile && !frameDbValues && !isAnalyzingAudio) {
+      void ensureAudioAnalyzed();
+    }
+  }, [sourceFile, frameDbValues, isAnalyzingAudio, ensureAudioAnalyzed]);
 
   const totalSilenceSec = doc.silenceSegments.reduce((sum, s) => sum + (s.end - s.start), 0);
 
@@ -22,6 +33,25 @@ export const SilenceCutterPanel: React.FC = () => {
 
   return (
     <div className="space-y-3.5">
+      {isAnalyzingAudio && (
+        <div className="rounded-xl border border-sky-400/25 bg-[#071128] p-3 space-y-1.5">
+          <div className="flex items-center justify-between text-xs gap-2">
+            <span className="text-sky-100 truncate">
+              {audioAnalysisStatusText || 'جاري تحليل الصوت لاكتشاف الصمت...'}
+            </span>
+            <span className="font-mono-tech text-sky-300 tabular-nums shrink-0" dir="ltr">
+              {audioAnalysisProgress}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+            <div
+              style={{ width: `${audioAnalysisProgress}%` }}
+              className="h-full bg-sky-400 transition-all duration-150"
+            />
+          </div>
+        </div>
+      )}
+
       <div className="flex items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-bold text-white">تقطيع الفواصل الصامتة التلقائي</h3>

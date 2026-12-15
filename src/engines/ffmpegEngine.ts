@@ -401,4 +401,75 @@ export async function extractAudioToMp3(
   }
 }
 
+/**
+ * Extracts real 16kHz Mono Float32 PCM audio from any video/audio container via FFmpeg.wasm.
+ * Serves as an automatic fallback when Web Audio decodeAudioData fails ("decoding failed")
+ * or on very large mobile video files.
+ */
+export async function extractPcm16kFromMedia(
+  sourceFile: Blob,
+  onProgress?: (percent: number, message: string) => void
+): Promise<{ mono16k: Float32Array; duration: number; hasAudio: boolean }> {
+  onProgress?.(22, 'تشغيل محرك FFmpeg الاحتياطي لقراءة الصوت...');
+  const ffmpeg = await getFFmpeg();
+
+  const uid = Math.random().toString(36).slice(2, 8);
+  const inputName = `pcm_in_${uid}.bin`;
+  const outputName = `pcm_out_${uid}.f32`;
+
+  let progressHandler: ((ev: { progress: number }) => void) | null = null;
+  try {
+    onProgress?.(32, 'تجهيز المسار الصوتي داخل المحرك المحلي...');
+    await ffmpeg.writeFile(inputName, await fetchFile(sourceFile));
+
+    progressHandler = ({ progress }: { progress: number }) => {
+      const clamped = Math.max(0, Math.min(0.99, progress || 0));
+      const pct = Math.round(35 + clamped * 45);
+      onProgress?.(pct, `فك ترميز الصوت عبر FFmpeg (${pct}%)...`);
+    };
+    ffmpeg.on('progress', progressHandler);
+
+    const exitCode = await ffmpeg.exec([
+      '-i',
+      inputName,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-f',
+      'f32le',
+      outputName,
+    ]);
+
+    if (exitCode !== 0) {
+      return { mono16k: new Float32Array(0), duration: 0, hasAudio: false };
+    }
+
+    const raw = await ffmpeg.readFile(outputName);
+    const bytes =
+      typeof raw === 'string'
+        ? new TextEncoder().encode(raw)
+        : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+
+    if (bytes.byteLength < 16) {
+      return { mono16k: new Float32Array(0), duration: 0, hasAudio: false };
+    }
+
+    const sampleCount = Math.floor(bytes.byteLength / 4);
+    const aligned = new Uint8Array(sampleCount * 4);
+    aligned.set(bytes.subarray(0, sampleCount * 4));
+    const mono16k = new Float32Array(aligned.buffer);
+    const duration = mono16k.length / 16000;
+
+    return { mono16k, duration, hasAudio: true };
+  } catch {
+    return { mono16k: new Float32Array(0), duration: 0, hasAudio: false };
+  } finally {
+    if (progressHandler) ffmpeg.off('progress', progressHandler);
+    await ffmpeg.deleteFile(inputName).catch(() => undefined);
+    await ffmpeg.deleteFile(outputName).catch(() => undefined);
+  }
+}
+
 export { findActiveCaption };

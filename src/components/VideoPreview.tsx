@@ -25,6 +25,7 @@ export const VideoPreview: React.FC = () => {
   const isPlaying = useEditorStore((s) => s.isPlaying);
   const setCurrentTime = useEditorStore((s) => s.setCurrentTime);
   const setIsPlaying = useEditorStore((s) => s.setIsPlaying);
+  const handleVideoMetadataLoaded = useEditorStore((s) => s.handleVideoMetadataLoaded);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -210,7 +211,11 @@ export const VideoPreview: React.FC = () => {
               ref={videoRef}
               src={videoBlobUrl}
               playsInline
-              preload="auto"
+              preload="metadata"
+              onLoadedMetadata={(e) => {
+                const v = e.currentTarget;
+                handleVideoMetadataLoaded(v.videoWidth, v.videoHeight, v.duration);
+              }}
               onClick={togglePlay}
               style={{ filter: videoFilterStyle }}
               className={`h-full w-full object-cover cursor-pointer ${isAudioOnly ? 'opacity-0' : ''}`}

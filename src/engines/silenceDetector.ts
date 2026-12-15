@@ -1,4 +1,5 @@
 import { SilenceSegment, VideoClip } from '../types/editor';
+import { extractPcm16kFromMedia } from './ffmpegEngine';
 
 export interface AudioAnalysisResult {
   duration: number;
@@ -7,31 +8,200 @@ export interface AudioAnalysisResult {
   mono16k: Float32Array;   // Resampled 16kHz mono PCM for Whisper AI
   frameDbValues: Float32Array; // dBFS per 20ms frame for instant threshold re-evaluation
   frameStepSec: number;
+  hasAudio?: boolean;
 }
 
 const FRAME_STEP_SEC = 0.02; // 20ms windows for accurate speech/silence boundaries
+const MAX_DIRECT_WEBAUDIO_BYTES = 110 * 1024 * 1024; // Above 110MB use FFmpeg audio-only extractor directly
+
+async function readBlobWithProgress(
+  blob: Blob,
+  onProgress?: (percent: number, label: string) => void
+): Promise<ArrayBuffer> {
+  if (typeof blob.stream !== 'function' || blob.size <= 0) {
+    return blob.arrayBuffer();
+  }
+
+  const reader = blob.stream().getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  let lastPct = 10;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        const pct = Math.min(24, Math.round(10 + (loaded / blob.size) * 14));
+        if (pct > lastPct) {
+          lastPct = pct;
+          onProgress?.(pct, 'قراءة بيانات الصوت من ملف الفيديو...');
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined.buffer;
+}
+
+function buildMetricsFromMonoPcm(
+  pcm: Float32Array,
+  sampleRate: number,
+  onProgress?: (percent: number, label: string) => void
+): { frameDbValues: Float32Array; waveformPeaks: number[] } {
+  const totalSamples = pcm.length;
+  const duration = totalSamples / Math.max(1, sampleRate);
+
+  onProgress?.(82, 'تحليل مستويات الطاقة الصوتية (RMS / dBFS)...');
+  const frameSampleCount = Math.max(1, Math.floor(sampleRate * FRAME_STEP_SEC));
+  const numFrames = Math.max(1, Math.ceil(totalSamples / frameSampleCount));
+  const frameDbValues = new Float32Array(numFrames);
+
+  for (let f = 0; f < numFrames; f++) {
+    const start = f * frameSampleCount;
+    const end = Math.min(totalSamples, start + frameSampleCount);
+    const count = end - start;
+    let sumSq = 0;
+    for (let i = start; i < end; i++) {
+      const s = pcm[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, count));
+    const db = rms > 1e-6 ? 20 * Math.log10(rms) : -96;
+    frameDbValues[f] = Math.max(-96, Math.min(0, db));
+  }
+
+  onProgress?.(90, 'رسم الموجة الصوتية الحقيقية...');
+  const peakBins = Math.min(480, Math.max(120, Math.round(duration * 12)));
+  const samplesPerBin = Math.max(1, Math.floor(totalSamples / peakBins));
+  const waveformPeaks: number[] = new Array(peakBins);
+  let maxPeak = 0.001;
+
+  for (let b = 0; b < peakBins; b++) {
+    const start = b * samplesPerBin;
+    const end = Math.min(totalSamples, start + samplesPerBin);
+    let peak = 0;
+    const stride = Math.max(1, Math.floor((end - start) / 256));
+    for (let i = start; i < end; i += stride) {
+      const val = Math.abs(pcm[i]);
+      if (val > peak) peak = val;
+    }
+    waveformPeaks[b] = peak;
+    if (peak > maxPeak) maxPeak = peak;
+  }
+
+  for (let b = 0; b < peakBins; b++) {
+    waveformPeaks[b] = Math.min(1, waveformPeaks[b] / maxPeak);
+  }
+
+  return { frameDbValues, waveformPeaks };
+}
+
+function normalizeMono16k(mono16k: Float32Array): Float32Array {
+  let maxAbs = 0;
+  for (let i = 0; i < mono16k.length; i++) {
+    const abs = Math.abs(mono16k[i]);
+    if (abs > maxAbs) maxAbs = abs;
+  }
+  if (maxAbs > 0.0005 && maxAbs < 0.92) {
+    const gain = 0.95 / maxAbs;
+    for (let i = 0; i < mono16k.length; i++) {
+      mono16k[i] *= gain;
+    }
+  }
+  return mono16k;
+}
 
 /**
- * Decodes real PCM audio from a video File/Blob using Web Audio API,
- * computes real RMS/dBFS energy frames, normalized waveform peaks,
- * and resamples a 16kHz mono Float32Array for local Whisper speech recognition.
+ * Decodes real PCM audio from a video File/Blob using Web Audio API with automatic
+ * FFmpeg.wasm fallback when decodeAudioData fails ("decoding failed"), times out,
+ * or on large mobile files — and handles silent videos gracefully without crashing.
  */
 export async function analyzeVideoAudio(
   file: Blob,
-  onProgress?: (percent: number, label: string) => void
+  onProgress?: (percent: number, label: string) => void,
+  knownDurationSec = 0
 ): Promise<AudioAnalysisResult> {
   onProgress?.(10, 'قراءة بيانات الصوت من ملف الفيديو...');
-  const arrayBuffer = await file.arrayBuffer();
 
-  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const audioCtx = new AudioCtx();
+  let audioBuffer: AudioBuffer | null = null;
 
-  let audioBuffer: AudioBuffer;
-  try {
-    onProgress?.(25, 'فك ترميز المسار الصوتي (Web Audio API)...');
-    audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-  } finally {
-    await audioCtx.close().catch(() => undefined);
+  if (file.size <= MAX_DIRECT_WEBAUDIO_BYTES) {
+    try {
+      const arrayBuffer = await readBlobWithProgress(file, onProgress);
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const audioCtx = new AudioCtx();
+
+      try {
+        onProgress?.(28, 'فك ترميز المسار الصوتي (Web Audio API)...');
+        // Race decodeAudioData against a 15s timeout so malformed containers never stall indefinitely
+        audioBuffer = await Promise.race<AudioBuffer>([
+          audioCtx.decodeAudioData(arrayBuffer.slice(0)),
+          new Promise<never>((_, reject) =>
+            window.setTimeout(() => reject(new Error('decodeAudioData timeout')), 15000)
+          ),
+        ]);
+      } finally {
+        await audioCtx.close().catch(() => undefined);
+      }
+    } catch {
+      // Fallback to FFmpeg.wasm audio extraction below (prevents "decoding failed" crashes)
+      audioBuffer = null;
+    }
+  }
+
+  // Fallback path: FFmpeg.wasm extracts 16kHz mono PCM directly from any container/codec
+  if (!audioBuffer) {
+    const fallback = await extractPcm16kFromMedia(file, onProgress);
+
+    if (!fallback.hasAudio || fallback.mono16k.length === 0) {
+      // Silent video (no audio track) — return valid empty analysis instead of throwing decoding failed
+      const safeDur = knownDurationSec > 0 ? knownDurationSec : 1;
+      const numFrames = Math.max(1, Math.ceil(safeDur / FRAME_STEP_SEC));
+      const frameDbValues = new Float32Array(numFrames);
+      frameDbValues.fill(-96);
+      onProgress?.(100, 'لا يوجد مسار صوتي في هذا الفيديو');
+      return {
+        duration: safeDur,
+        sampleRate: 16000,
+        waveformPeaks: new Array(120).fill(0.03),
+        mono16k: new Float32Array(0),
+        frameDbValues,
+        frameStepSec: FRAME_STEP_SEC,
+        hasAudio: false,
+      };
+    }
+
+    const { frameDbValues, waveformPeaks } = buildMetricsFromMonoPcm(
+      fallback.mono16k,
+      16000,
+      onProgress
+    );
+    const normalized16k = normalizeMono16k(fallback.mono16k);
+    onProgress?.(100, 'اكتمل تحليل الصوت');
+
+    return {
+      duration: fallback.duration > 0 ? fallback.duration : knownDurationSec,
+      sampleRate: 16000,
+      waveformPeaks,
+      mono16k: normalized16k,
+      frameDbValues,
+      frameStepSec: FRAME_STEP_SEC,
+      hasAudio: true,
+    };
   }
 
   const duration = audioBuffer.duration;
@@ -70,7 +240,7 @@ export async function analyzeVideoAudio(
     frameDbValues[f] = Math.max(-96, Math.min(0, db));
   }
 
-  // Generate 320 waveform peaks for sharp timeline display
+  // Generate waveform peaks for sharp timeline display
   onProgress?.(65, 'رسم الموجة الصوتية الحقيقية...');
   const peakBins = Math.min(480, Math.max(120, Math.round(duration * 12)));
   const samplesPerBin = Math.max(1, Math.floor(totalSamples / peakBins));
@@ -81,7 +251,6 @@ export async function analyzeVideoAudio(
     const start = b * samplesPerBin;
     const end = Math.min(totalSamples, start + samplesPerBin);
     let peak = 0;
-    // Stride for fast high-precision peak detection on long videos
     const stride = Math.max(1, Math.floor((end - start) / 256));
     for (let i = start; i < end; i += stride) {
       let val = 0;
@@ -109,20 +278,7 @@ export async function analyzeVideoAudio(
   src.connect(offlineCtx.destination);
   src.start(0);
   const rendered16k = await offlineCtx.startRendering();
-  const mono16k = rendered16k.getChannelData(0).slice();
-
-  // Peak-normalize 16kHz mono PCM to [-0.95, 0.95] so quiet Arabic speech is clearly detected
-  let maxAbs = 0;
-  for (let i = 0; i < mono16k.length; i++) {
-    const abs = Math.abs(mono16k[i]);
-    if (abs > maxAbs) maxAbs = abs;
-  }
-  if (maxAbs > 0.0005 && maxAbs < 0.92) {
-    const gain = 0.95 / maxAbs;
-    for (let i = 0; i < mono16k.length; i++) {
-      mono16k[i] *= gain;
-    }
-  }
+  const mono16k = normalizeMono16k(rendered16k.getChannelData(0).slice());
 
   onProgress?.(100, 'اكتمل تحليل الصوت');
 
@@ -133,6 +289,7 @@ export async function analyzeVideoAudio(
     mono16k,
     frameDbValues,
     frameStepSec: FRAME_STEP_SEC,
+    hasAudio: true,
   };
 }
 

@@ -7,12 +7,15 @@ import { CaptionLanguage, CaptionPosition, CaptionTemplate } from '../../types/e
 import { formatTimecode } from '../VideoPreview';
 
 export const CaptionsPanel: React.FC = () => {
+  const sourceFile = useEditorStore((s) => s.sourceFile);
   const mono16k = useEditorStore((s) => s.mono16k);
   const sourceDuration = useEditorStore((s) => s.sourceDuration);
   const projectName = useEditorStore((s) => s.projectName);
   const captionLanguage = useEditorStore((s) => s.captionLanguage);
+  const isAnalyzingAudio = useEditorStore((s) => s.isAnalyzingAudio);
   const doc = useEditorStore((s) => s.doc);
 
+  const ensureAudioAnalyzed = useEditorStore((s) => s.ensureAudioAnalyzed);
   const setCaptionLanguage = useEditorStore((s) => s.setCaptionLanguage);
   const setCaptions = useEditorStore((s) => s.setCaptions);
   const updateCaptionCue = useEditorStore((s) => s.updateCaptionCue);
@@ -72,9 +75,35 @@ export const CaptionsPanel: React.FC = () => {
   };
 
   const handleTranscribeCurrent = async () => {
-    if (!mono16k || isProcessing) return;
+    if (!sourceFile || isProcessing) return;
     setStandaloneAudioName(null);
-    await runTranscription(mono16k, sourceDuration);
+    setErrorMsg(null);
+
+    let pcm = mono16k;
+    let dur = sourceDuration;
+
+    if (!pcm) {
+      setIsProcessing(true);
+      setProgressPct(6);
+      setProgressMsg('استخراج وتجهيز الصوت (16kHz Mono)...');
+      const ok = await ensureAudioAnalyzed();
+      const latest = useEditorStore.getState();
+      if (!ok || !latest.mono16k) {
+        setIsProcessing(false);
+        setErrorMsg('تعذر تجهيز المسار الصوتي من هذا الملف');
+        return;
+      }
+      pcm = latest.mono16k;
+      dur = latest.sourceDuration;
+    }
+
+    if (pcm.length === 0) {
+      setIsProcessing(false);
+      setErrorMsg('هذا الفيديو لا يحتوي على مسار صوتي للتفريغ');
+      return;
+    }
+
+    await runTranscription(pcm, dur);
   };
 
   const handleStandaloneAudioFile = async (file: File | undefined) => {
@@ -188,12 +217,12 @@ export const CaptionsPanel: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
         <button
           type="button"
-          disabled={!mono16k || isProcessing}
+          disabled={!sourceFile || isProcessing || isAnalyzingAudio}
           onClick={() => void handleTranscribeCurrent()}
           className="w-full min-h-[44px] rounded-xl bg-sky-500 px-3 text-xs sm:text-sm font-bold text-slate-950 flex items-center justify-center gap-2 hover:bg-sky-400 active:scale-[0.99] transition disabled:opacity-50"
         >
           <Sparkles className="h-4 w-4 shrink-0" />
-          <span>{isProcessing ? 'جاري التفريغ...' : 'استخراج الكلام (16kHz)'}</span>
+          <span>{isProcessing || isAnalyzingAudio ? 'جاري التجهيز...' : 'استخراج الكلام (16kHz)'}</span>
         </button>
 
         <button
