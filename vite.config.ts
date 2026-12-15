@@ -7,13 +7,18 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(({ mode }) => {
   const isProd = mode === 'production';
+  const buildTime = String(Date.now());
 
   return {
+    define: {
+      __BUILD_TIME__: JSON.stringify(buildTime),
+    },
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        injectRegister: 'auto',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
@@ -54,10 +59,10 @@ export default defineConfig(({ mode }) => {
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /\/version\.json$/],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           // Keep upfront precache ultra-lean (<400KB): lazy-cache heavy .wasm files via runtimeCaching below
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,webp,woff2}'],
           ...(isProd
             ? {
                 runtimeCaching: [
@@ -140,6 +145,23 @@ export default defineConfig(({ mode }) => {
           type: 'module',
         },
       }),
+      {
+        name: 'emit-version-json',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          if (fs.existsSync(distDir)) {
+            fs.writeFileSync(
+              path.resolve(distDir, 'version.json'),
+              JSON.stringify({ version: buildTime }, null, 2) + '\n',
+              'utf-8'
+            );
+          }
+        },
+      },
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',

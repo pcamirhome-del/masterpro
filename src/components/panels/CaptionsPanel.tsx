@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, FileAudio, FileText, Sparkles, Trash2 } from 'lucide-react';
+import { CheckCircle2, CloudDownload, Eye, EyeOff, FileAudio, FileText, Sparkles, Trash2 } from 'lucide-react';
 import { analyzeVideoAudio } from '../../engines/silenceDetector';
 import { WhisperClient, WhisperModelOption } from '../../engines/whisperClient';
 import { useEditorStore } from '../../store/editorStore';
@@ -26,11 +26,13 @@ export const CaptionsPanel: React.FC = () => {
   const clientRef = useRef<WhisperClient | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [modelChoice, setModelChoice] = useState<WhisperModelOption>('small');
+  const [modelChoice, setModelChoice] = useState<WhisperModelOption>('auto');
   const [includeTimestampsInTxt, setIncludeTimestampsInTxt] = useState(true);
   const [isProcessing, setIsProcessing] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
   const [progressMsg, setProgressMsg] = useState('');
+  const [isDownloadingModel, setIsDownloadingModel] = useState(false);
+  const [isModelCachedLocally, setIsModelCachedLocally] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [modelStatusInfo, setModelStatusInfo] = useState<string | null>(null);
   const [standaloneAudioName, setStandaloneAudioName] = useState<string | null>(null);
@@ -44,8 +46,9 @@ export const CaptionsPanel: React.FC = () => {
   const runTranscription = async (pcm16k: Float32Array, durationSec: number) => {
     setErrorMsg(null);
     setIsProcessing(true);
+    setIsDownloadingModel(false);
     setProgressPct(5);
-    setProgressMsg('تشغيل محرك Whisper متعدد اللغات...');
+    setProgressMsg('تشغيل محرك Whisper المحسّن متعدد اللغات...');
 
     const client = new WhisperClient();
     clientRef.current = client;
@@ -58,10 +61,17 @@ export const CaptionsPanel: React.FC = () => {
         (p) => {
           setProgressPct(p.percent);
           setProgressMsg(p.message);
+          if (p.isDownloadingModel !== undefined) {
+            setIsDownloadingModel(p.isDownloadingModel);
+          }
+          if (p.cachedLocally) {
+            setIsModelCachedLocally(true);
+          }
         },
         modelChoice
       );
       setCaptions(res.cues);
+      setIsModelCachedLocally(res.cachedLocally);
       setModelStatusInfo(`${res.modelId.split('/')[1]} (${res.backend.toUpperCase()})`);
     } catch (err) {
       setErrorMsg(
@@ -71,6 +81,7 @@ export const CaptionsPanel: React.FC = () => {
       );
     } finally {
       setIsProcessing(false);
+      setIsDownloadingModel(false);
     }
   };
 
@@ -207,8 +218,9 @@ export const CaptionsPanel: React.FC = () => {
             onChange={(e) => setModelChoice(e.target.value as WhisperModelOption)}
             className="w-full min-h-[44px] rounded-xl border border-sky-400/25 bg-[#07132e] px-2.5 text-base text-white focus:border-sky-400 focus:outline-none"
           >
-            <option value="small">Whisper Small (سريع ودقيق)</option>
+            <option value="auto">تلقائي (Turbo WebGPU / Small WASM)</option>
             <option value="large-v3-turbo">Large v3 Turbo (WebGPU)</option>
+            <option value="small">Whisper Small q8 (WASM)</option>
           </select>
         </div>
       </div>
@@ -236,11 +248,14 @@ export const CaptionsPanel: React.FC = () => {
         </button>
       </div>
 
-      {/* Real Progress Bar from Whisper Worker */}
+      {/* Real Progress Bar + First-Time Model Download / Local Cache Status Indicator */}
       {isProcessing && (
         <div className="rounded-xl border border-sky-400/25 bg-[#071128] p-3 space-y-1.5">
           <div className="flex items-center justify-between text-xs gap-2">
-            <span className="text-sky-100 truncate">{progressMsg}</span>
+            <span className="flex items-center gap-1.5 text-sky-100 truncate">
+              {isDownloadingModel && <CloudDownload className="h-3.5 w-3.5 text-sky-400 shrink-0 animate-pulse" />}
+              <span className="truncate">{progressMsg}</span>
+            </span>
             <span className="font-mono-tech text-sky-300 tabular-nums shrink-0" dir="ltr">
               {progressPct}%
             </span>
@@ -251,6 +266,20 @@ export const CaptionsPanel: React.FC = () => {
               className="h-full bg-sky-400 transition-all duration-150"
             />
           </div>
+          {isDownloadingModel && (
+            <p className="text-[11px] text-slate-400">
+              يُحمَّل النموذج المحسّن لأول مرة فقط ثم يُحفظ محلياً في الكاش للعمل بدون إنترنت لاحقاً.
+            </p>
+          )}
+        </div>
+      )}
+
+      {!isProcessing && isModelCachedLocally && modelStatusInfo && (
+        <div className="flex items-center gap-2 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+          <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+          <span>
+            النموذج المحسّن محفوظ محلياً في الكاش ({modelStatusInfo})
+          </span>
         </div>
       )}
 
@@ -453,7 +482,8 @@ export const CaptionsPanel: React.FC = () => {
 
               <input
                 type="text"
-                dir={cue.language === 'ar' ? 'rtl' : 'auto'}
+                dir={cue.language === 'ar' ? 'rtl' : 'ltr'}
+                lang={cue.language}
                 style={{ unicodeBidi: 'plaintext' }}
                 value={cue.text}
                 onChange={(e) => updateCaptionCue(cue.id, { text: e.target.value })}

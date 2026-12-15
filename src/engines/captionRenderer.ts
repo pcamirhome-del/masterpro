@@ -2,6 +2,34 @@ import { CaptionCue, CaptionStyle } from '../types/editor';
 
 type CanvasContext2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
+const ARABIC_FONT_STACK = '"Cairo", "Tajawal", "Noto Sans Arabic", system-ui, sans-serif';
+let fontsReadyPromise: Promise<void> | null = null;
+
+/**
+ * Waits for Arabic web fonts (Cairo / Tajawal / Noto Sans Arabic) to finish loading
+ * before drawing captions onto HTML5 Canvas or OffscreenCanvas so connected glyphs
+ * and diacritics render crisply in both live preview and exported video.
+ */
+export function ensureArabicFontsReady(): Promise<void> {
+  if (typeof document === 'undefined' || !('fonts' in document)) {
+    return Promise.resolve();
+  }
+  if (!fontsReadyPromise) {
+    fontsReadyPromise = (async () => {
+      try {
+        await Promise.allSettled([
+          document.fonts.ready,
+          document.fonts.load('800 44px "Cairo"'),
+          document.fonts.load('700 44px "Tajawal"'),
+        ]);
+      } catch {
+        // Proceed with system Arabic fallback font if offline before first font load
+      }
+    })();
+  }
+  return fontsReadyPromise;
+}
+
 function roundRectPath(
   ctx: CanvasContext2D,
   x: number,
@@ -48,40 +76,54 @@ export function renderCaptionOnCanvas(
 ): void {
   if (!style.enabled || !cue || !cue.text.trim()) return;
 
+  const cleanCueText = cue.text.replace(/\uFFFD/g, '').trim();
+  if (!cleanCueText) return;
+
   const scaleFactor = height / 1080;
   const fontSizePx = Math.max(14, Math.round(style.fontSize * scaleFactor));
-  const lineHeight = Math.round(fontSizePx * 1.42);
+  const lineHeight = Math.round(fontSizePx * 1.44);
   const maxTextWidth = width * 0.84;
 
   const isArabic =
-    cue.language === 'ar' || /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(cue.text);
+    cue.language === 'ar' || /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(cleanCueText);
 
   ctx.save();
-  ctx.font = `800 ${fontSizePx}px "Cairo", "Tajawal", system-ui, sans-serif`;
+  ctx.font = `800 ${fontSizePx}px ${ARABIC_FONT_STACK}`;
   ctx.textBaseline = 'middle';
   ctx.direction = isArabic ? 'rtl' : 'ltr';
   ctx.textAlign = 'center';
 
-  // Build word tokens with timing so Karaoke highlight works per-word
+  // Build word tokens with character-proportional timing if words are not already present
   const tokens =
     cue.words && cue.words.length > 0
       ? cue.words
-      : cue.text
-          .trim()
-          .split(/\s+/)
-          .map((word, idx, arr) => {
-            const segDur = (cue.end - cue.start) / Math.max(1, arr.length);
-            return {
-              text: word,
-              start: cue.start + idx * segDur,
-              end: cue.start + (idx + 1) * segDur,
-            };
+          .map((w) => ({ ...w, text: w.text.replace(/\uFFFD/g, '').trim() }))
+          .filter((w) => w.text.length > 0)
+      : (() => {
+          const words = cleanCueText.split(/\s+/).filter(Boolean);
+          const weights = words.map((w) => Array.from(w).length + 1);
+          const totalW = weights.reduce((s, v) => s + v, 0);
+          const dur = Math.max(0.25, cue.end - cue.start);
+          let cur = cue.start;
+          return words.map((word, idx) => {
+            const share = (weights[idx] / Math.max(1, totalW)) * dur;
+            const s = cur;
+            const e = idx === words.length - 1 ? cue.end : cur + share;
+            cur = e;
+            return { text: word, start: s, end: e };
           });
+        })();
+
+  if (tokens.length === 0) {
+    ctx.restore();
+    return;
+  }
 
   // Wrap tokens into visual lines fitting maxTextWidth
   const spaceWidth = ctx.measureText(' ').width;
   interface MeasuredLine {
     tokens: typeof tokens;
+    lineText: string;
     totalWidth: number;
   }
   const lines: MeasuredLine[] = [];
@@ -92,7 +134,12 @@ export function renderCaptionOnCanvas(
     const w = ctx.measureText(tok.text).width;
     const needed = currentLine.length === 0 ? w : currentWidth + spaceWidth + w;
     if (needed > maxTextWidth && currentLine.length > 0) {
-      lines.push({ tokens: currentLine, totalWidth: currentWidth });
+      const lineText = currentLine.map((t) => t.text).join(' ');
+      lines.push({
+        tokens: currentLine,
+        lineText,
+        totalWidth: ctx.measureText(lineText).width,
+      });
       currentLine = [tok];
       currentWidth = w;
     } else {
@@ -101,7 +148,12 @@ export function renderCaptionOnCanvas(
     }
   }
   if (currentLine.length > 0) {
-    lines.push({ tokens: currentLine, totalWidth: currentWidth });
+    const lineText = currentLine.map((t) => t.text).join(' ');
+    lines.push({
+      tokens: currentLine,
+      lineText,
+      totalWidth: ctx.measureText(lineText).width,
+    });
   }
 
   // Compute Y position
@@ -116,10 +168,10 @@ export function renderCaptionOnCanvas(
   }
 
   const startY = anchorY - ((lines.length - 1) * lineHeight) / 2;
-  const padX = Math.round(18 * scaleFactor);
+  const padX = Math.round(20 * scaleFactor);
   const padY = Math.round(10 * scaleFactor);
 
-  // For classic-pill or neon-box, draw backdrop per block or per line
+  // Backdrop for classic-pill or neon-box templates
   if (style.template === 'classic-pill' || style.template === 'neon-box') {
     const widest = Math.max(...lines.map((l) => l.totalWidth));
     const boxW = Math.min(width * 0.92, widest + padX * 2);
@@ -143,39 +195,69 @@ export function renderCaptionOnCanvas(
     ctx.restore();
   }
 
-  // Draw each line word-by-word respecting RTL vs LTR order
-  // Note: When drawing connected Arabic words individually, we preserve full-line contextual shaping
-  // if needed or draw word-by-word with native RTL cursor stepping. Since Arabic words are separated
-  // by spaces, word-level connected glyphs inside each word stay 100% connected!
+  // For non-karaoke templates, render full connected RTL lines centered via native HarfBuzz shaping
+  if (style.template !== 'karaoke') {
+    ctx.direction = isArabic ? 'rtl' : 'ltr';
+    ctx.textAlign = 'center';
+    const centerX = width / 2;
+
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      const line = lines[lineIdx];
+      const y = startY + lineIdx * lineHeight;
+
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.miterLimit = 2;
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.78)';
+      ctx.shadowBlur = 8 * scaleFactor;
+      ctx.shadowOffsetY = 2 * scaleFactor;
+
+      if (style.template === 'bold-stroke') {
+        ctx.lineWidth = Math.max(2, 6 * scaleFactor);
+        ctx.strokeStyle = style.strokeColor;
+        ctx.strokeText(line.lineText, centerX, y);
+      }
+
+      ctx.fillStyle = style.primaryColor;
+      ctx.fillText(line.lineText, centerX, y);
+      ctx.restore();
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // Karaoke template: connected Arabic words with per-word active highlight pill in strict RTL order
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const line = lines[lineIdx];
     const y = startY + lineIdx * lineHeight;
     const centerX = width / 2;
 
-    // For RTL: first word starts on the RIGHT edge of the centered line and advances leftward.
-    // For LTR: first word starts on the LEFT edge of the centered line and advances rightward.
-    let cursorX = isArabic
-      ? centerX + line.totalWidth / 2
-      : centerX - line.totalWidth / 2;
+    const tokenWidths = line.tokens.map((t) => ctx.measureText(t.text).width);
+    const measuredSum =
+      tokenWidths.reduce((sum, w) => sum + w, 0) +
+      Math.max(0, line.tokens.length - 1) * spaceWidth;
 
-    ctx.textAlign = isArabic ? 'right' : 'left';
+    let cursorX = isArabic
+      ? centerX + measuredSum / 2
+      : centerX - measuredSum / 2;
+
+    ctx.direction = isArabic ? 'rtl' : 'ltr';
+    ctx.textAlign = 'center';
 
     for (let tIdx = 0; tIdx < line.tokens.length; tIdx++) {
       const tok = line.tokens[tIdx];
-      const tokWidth = ctx.measureText(tok.text).width;
+      const tokWidth = tokenWidths[tIdx];
+      const wordCenterX = isArabic ? cursorX - tokWidth / 2 : cursorX + tokWidth / 2;
       const isActive = sourceTime >= tok.start && sourceTime <= tok.end;
 
-      // Active word highlight pill in Karaoke template
-      if (style.template === 'karaoke' && isActive) {
+      if (isActive) {
         const pillPadX = Math.round(8 * scaleFactor);
         const pillH = Math.round(fontSizePx * 1.18);
-        const pillX = isArabic
-          ? cursorX - tokWidth - pillPadX
-          : cursorX - pillPadX;
         ctx.save();
         roundRectPath(
           ctx,
-          pillX,
+          wordCenterX - tokWidth / 2 - pillPadX,
           y - pillH / 2,
           tokWidth + pillPadX * 2,
           pillH,
@@ -186,7 +268,6 @@ export function renderCaptionOnCanvas(
         ctx.restore();
       }
 
-      // Stroke & Shadow
       ctx.save();
       ctx.lineJoin = 'round';
       ctx.miterLimit = 2;
@@ -194,19 +275,12 @@ export function renderCaptionOnCanvas(
       ctx.shadowBlur = 8 * scaleFactor;
       ctx.shadowOffsetY = 2 * scaleFactor;
 
-      if (style.template === 'bold-stroke' || style.template === 'karaoke') {
-        ctx.lineWidth = Math.max(2, (style.template === 'bold-stroke' ? 6 : 4.5) * scaleFactor);
-        ctx.strokeStyle = style.strokeColor;
-        ctx.strokeText(tok.text, cursorX, y);
-      }
+      ctx.lineWidth = Math.max(2, 4.5 * scaleFactor);
+      ctx.strokeStyle = style.strokeColor;
+      ctx.strokeText(tok.text, wordCenterX, y);
 
-      if (style.template === 'karaoke') {
-        ctx.fillStyle = isActive ? '#061026' : style.primaryColor;
-      } else if (style.template === 'neon-box' || style.template === 'classic-pill' || style.template === 'bold-stroke') {
-        ctx.fillStyle = isActive ? style.highlightColor : style.primaryColor;
-      }
-
-      ctx.fillText(tok.text, cursorX, y);
+      ctx.fillStyle = isActive ? '#061026' : style.primaryColor;
+      ctx.fillText(tok.text, wordCenterX, y);
       ctx.restore();
 
       const step = tokWidth + spaceWidth;

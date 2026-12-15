@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AudioLines, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
-import { findActiveCaption, renderCaptionOnCanvas } from '../engines/captionRenderer';
+import { ensureArabicFontsReady, findActiveCaption, renderCaptionOnCanvas } from '../engines/captionRenderer';
 import {
   computeTimelineMappings,
   mapTimelineToSourceTime,
@@ -31,6 +31,17 @@ export const VideoPreview: React.FC = () => {
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const lastFrameTsRef = useRef<number>(0);
+  const [fontsReady, setFontsReady] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    void ensureArabicFontsReady().then(() => {
+      if (mounted) setFontsReady(true);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const { mappings, totalDuration } = useMemo(
     () => computeTimelineMappings(doc.clips),
@@ -98,6 +109,7 @@ export const VideoPreview: React.FC = () => {
     doc.aspectRatio,
     sourceWidth,
     sourceHeight,
+    fontsReady,
   ]);
 
   // Sync HTML5 video element to currentTime when paused or scrubbing

@@ -8,7 +8,7 @@ import {
   ExportProgress,
   VideoClip,
 } from '../types/editor';
-import { findActiveCaption, renderCaptionOnCanvas } from './captionRenderer';
+import { ensureArabicFontsReady, findActiveCaption, renderCaptionOnCanvas } from './captionRenderer';
 import { exportWithFFmpeg, resolveOutputDimensions } from './ffmpegEngine';
 
 /**
@@ -296,6 +296,10 @@ export async function exportProjectToMp4(params: {
       videoEl.addEventListener('loadeddata', onLoaded);
       videoEl.addEventListener('error', onErr);
     });
+
+    if (captionStyle.enabled && captions.length > 0) {
+      await ensureArabicFontsReady();
+    }
 
     const canvas = document.createElement('canvas');
     canvas.width = width;

@@ -108,15 +108,36 @@ function buildMetricsFromMonoPcm(
 }
 
 function normalizeMono16k(mono16k: Float32Array): Float32Array {
+  const len = mono16k.length;
+  if (len === 0) return mono16k;
+
+  // 1. Remove DC offset and sanitize non-finite samples so Whisper sees a clean zero-centered signal
+  let sum = 0;
+  for (let i = 0; i < len; i++) {
+    const v = mono16k[i];
+    if (Number.isFinite(v)) {
+      sum += v;
+    } else {
+      mono16k[i] = 0;
+    }
+  }
+  const dcOffset = sum / len;
+
   let maxAbs = 0;
-  for (let i = 0; i < mono16k.length; i++) {
-    const abs = Math.abs(mono16k[i]);
+  for (let i = 0; i < len; i++) {
+    const centered = mono16k[i] - dcOffset;
+    mono16k[i] = centered;
+    const abs = Math.abs(centered);
     if (abs > maxAbs) maxAbs = abs;
   }
-  if (maxAbs > 0.0005 && maxAbs < 0.92) {
-    const gain = 0.95 / maxAbs;
-    for (let i = 0; i < mono16k.length; i++) {
-      mono16k[i] *= gain;
+
+  // 2. Peak-normalize cleanly into [-0.95, 0.95] (strictly clamped to [-1.0, 1.0])
+  if (maxAbs > 0.0005) {
+    const gain = maxAbs < 0.92 || maxAbs > 1.0 ? 0.95 / maxAbs : 1;
+    if (gain !== 1) {
+      for (let i = 0; i < len; i++) {
+        mono16k[i] = Math.max(-1, Math.min(1, mono16k[i] * gain));
+      }
     }
   }
   return mono16k;
@@ -268,13 +289,30 @@ export async function analyzeVideoAudio(
     waveformPeaks[b] = Math.min(1, waveformPeaks[b] / maxPeak);
   }
 
-  // Resample to 16kHz Mono for Whisper ONNX
-  onProgress?.(82, 'تهيئة الصوت بمعدل 16kHz وتطبيع المستوى (Normalize)...');
+  // Manual mono channel mixdown before resampling to 16kHz Mono for Whisper ONNX
+  onProgress?.(82, 'دمج القنوات وإعادة التشكيل إلى 16kHz Mono مع إزالة DC Offset...');
   const targetSampleRate = 16000;
   const targetLength = Math.max(1, Math.ceil(duration * targetSampleRate));
   const offlineCtx = new OfflineAudioContext(1, targetLength, targetSampleRate);
+
+  // Build explicit 1-channel mono AudioBuffer so multi-channel mixdown is 100% deterministic
+  const monoSourceBuffer = offlineCtx.createBuffer(1, totalSamples, sampleRate);
+  const monoOut = monoSourceBuffer.getChannelData(0);
+  if (channels === 1) {
+    monoOut.set(channelData[0]);
+  } else {
+    const invCh = 1 / channels;
+    for (let i = 0; i < totalSamples; i++) {
+      let s = 0;
+      for (let c = 0; c < channels; c++) {
+        s += channelData[c][i];
+      }
+      monoOut[i] = s * invCh;
+    }
+  }
+
   const src = offlineCtx.createBufferSource();
-  src.buffer = audioBuffer;
+  src.buffer = monoSourceBuffer;
   src.connect(offlineCtx.destination);
   src.start(0);
   const rendered16k = await offlineCtx.startRendering();

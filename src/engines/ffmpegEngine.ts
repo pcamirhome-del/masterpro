@@ -9,7 +9,7 @@ import {
   ExportProgress,
   VideoClip,
 } from '../types/editor';
-import { findActiveCaption, renderCaptionOnCanvas } from './captionRenderer';
+import { ensureArabicFontsReady, findActiveCaption, renderCaptionOnCanvas } from './captionRenderer';
 
 let ffmpegInstance: FFmpeg | null = null;
 let loadPromise: Promise<FFmpeg> | null = null;
@@ -117,6 +117,7 @@ async function renderCuePng(
   height: number,
   style: CaptionStyle
 ): Promise<Uint8Array> {
+  await ensureArabicFontsReady();
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -410,12 +411,12 @@ export async function extractPcm16kFromMedia(
   sourceFile: Blob,
   onProgress?: (percent: number, message: string) => void
 ): Promise<{ mono16k: Float32Array; duration: number; hasAudio: boolean }> {
-  onProgress?.(22, 'تشغيل محرك FFmpeg الاحتياطي لقراءة الصوت...');
+  onProgress?.(22, 'تشغيل محرك FFmpeg لاستخراج صوت 16kHz Mono نظيف...');
   const ffmpeg = await getFFmpeg();
 
   const uid = Math.random().toString(36).slice(2, 8);
   const inputName = `pcm_in_${uid}.bin`;
-  const outputName = `pcm_out_${uid}.f32`;
+  const outputName = `pcm_out_${uid}.pcm`;
 
   let progressHandler: ((ev: { progress: number }) => void) | null = null;
   try {
@@ -425,10 +426,11 @@ export async function extractPcm16kFromMedia(
     progressHandler = ({ progress }: { progress: number }) => {
       const clamped = Math.max(0, Math.min(0.99, progress || 0));
       const pct = Math.round(35 + clamped * 45);
-      onProgress?.(pct, `فك ترميز الصوت عبر FFmpeg (${pct}%)...`);
+      onProgress?.(pct, `فك ترميز الصوت 16kHz Mono عبر FFmpeg (${pct}%)...`);
     };
     ffmpeg.on('progress', progressHandler);
 
+    // Extract strict 16,000 Hz Mono signed 16-bit PCM (-vn -ac 1 -ar 16000 -c:a pcm_s16le)
     const exitCode = await ffmpeg.exec([
       '-i',
       inputName,
@@ -437,8 +439,10 @@ export async function extractPcm16kFromMedia(
       '1',
       '-ar',
       '16000',
+      '-c:a',
+      'pcm_s16le',
       '-f',
-      'f32le',
+      's16le',
       outputName,
     ]);
 
@@ -452,14 +456,17 @@ export async function extractPcm16kFromMedia(
         ? new TextEncoder().encode(raw)
         : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
 
-    if (bytes.byteLength < 16) {
+    if (bytes.byteLength < 8) {
       return { mono16k: new Float32Array(0), duration: 0, hasAudio: false };
     }
 
-    const sampleCount = Math.floor(bytes.byteLength / 4);
-    const aligned = new Uint8Array(sampleCount * 4);
-    aligned.set(bytes.subarray(0, sampleCount * 4));
-    const mono16k = new Float32Array(aligned.buffer);
+    const sampleCount = Math.floor(bytes.byteLength / 2);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+    const mono16k = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      const s16 = view.getInt16(i * 2, true);
+      mono16k[i] = Math.max(-1, Math.min(1, s16 / 32768));
+    }
     const duration = mono16k.length / 16000;
 
     return { mono16k, duration, hasAudio: true };
