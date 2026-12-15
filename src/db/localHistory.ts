@@ -75,12 +75,8 @@ export async function saveVideoToOPFS(opfsFileName: string, file: Blob): Promise
       const handle = await root.getFileHandle(opfsFileName, { create: true });
       if (typeof handle.createWritable === 'function') {
         const writable = await handle.createWritable();
-        if (typeof file.stream === 'function') {
-          await file.stream().pipeTo(writable);
-        } else {
-          await writable.write(file);
-          await writable.close();
-        }
+        await writable.write(file);
+        await writable.close();
         return;
       }
     } catch {
