@@ -35,6 +35,7 @@ export const LocalHistoryDrawer: React.FC<LocalHistoryDrawerProps> = ({ open, on
   const deleteProjectById = useEditorStore((s) => s.deleteProjectById);
 
   const [filter, setFilter] = useState<HistoryFilter>('all');
+  const [syncTick, setSyncTick] = useState(0);
   const [previewProject, setPreviewProject] = useState<ProjectRecord | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
@@ -42,17 +43,16 @@ export const LocalHistoryDrawer: React.FC<LocalHistoryDrawerProps> = ({ open, on
   const previewUrlRef = useRef<string | null>(null);
   const previewTokenRef = useRef(0);
 
-  // Live reactive IndexedDB query (zero manual reload!)
+  // Live reactive IndexedDB query + instant cross-tab BroadcastChannel sync (zero reload!)
   const projects = useLiveQuery(
     () => db.projects.orderBy('updatedAt').reverse().toArray(),
-    []
+    [syncTick]
   );
 
-  // Subscribe to BroadcastChannel for instant multi-tab sync
+  // Subscribe to BroadcastChannel for instant multi-tab sync with proper cleanup on unmount
   useEffect(() => {
     const unsubscribe = subscribeProjectSync(() => {
-      // Dexie useLiveQuery automatically reacts to IndexedDB writes;
-      // keeping subscription ensures instant cross-tab awareness.
+      setSyncTick((n) => n + 1);
     });
     return unsubscribe;
   }, []);

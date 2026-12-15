@@ -381,7 +381,26 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       isPlaying: false,
     });
 
-    // Background Task: Stream file safely to OPFS + WebP thumbnail + Dexie history record
+    // Optimistic 0ms Local History entry so history list & badge update instantaneously
+    const optimisticRecord: ProjectRecord = {
+      id,
+      name: projectName,
+      fileName: file.name,
+      opfsFileName,
+      mimeType: file.type || (isAudioFile ? 'audio/mpeg' : 'video/mp4'),
+      fileSizeBytes: file.size,
+      sourceWidth: 1280,
+      sourceHeight: 720,
+      sourceDuration: 0,
+      editedDuration: 0,
+      thumbnailDataUrl: '',
+      editorState: initialDoc,
+      createdAt: now,
+      updatedAt: now,
+    };
+    void saveProjectRecord(optimisticRecord).catch(() => undefined);
+
+    // Background Task: Stream file safely to OPFS + WebP thumbnail + update Dexie history record
     void (async () => {
       try {
         await saveVideoToOPFS(opfsFileName, file);
@@ -649,11 +668,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   },
 
   deleteProjectById: async (id: string, opfsFileName: string) => {
-    const isCurrent = get().projectId === id;
-    await removeProjectAndMedia(id, opfsFileName);
-    if (isCurrent) {
+    // Optimistically clear active project immediately (0ms UI latency) before OPFS removal
+    if (get().projectId === id) {
       get().closeActiveProject();
     }
+    await removeProjectAndMedia(id, opfsFileName);
   },
 
   splitAtPlayhead: () => {

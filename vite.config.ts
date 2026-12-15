@@ -53,11 +53,28 @@ export default defineConfig(({ mode }) => {
           skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,
-          maximumFileSizeToCacheInBytes: 40 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,wasm}'],
+          navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/api\//],
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          // Keep upfront precache ultra-lean (<400KB): lazy-cache heavy .wasm files via runtimeCaching below
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           ...(isProd
             ? {
                 runtimeCaching: [
+                  {
+                    urlPattern: /\.wasm(\?.*)?$/i,
+                    handler: 'CacheFirst',
+                    options: {
+                      cacheName: 'lazy-wasm-engines-cache',
+                      expiration: {
+                        maxEntries: 12,
+                        maxAgeSeconds: 60 * 60 * 24 * 365,
+                      },
+                      cacheableResponse: {
+                        statuses: [200],
+                      },
+                    },
+                  },
                   {
                     urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
                     handler: 'CacheFirst',
@@ -94,6 +111,20 @@ export default defineConfig(({ mode }) => {
                       expiration: {
                         maxEntries: 60,
                         maxAgeSeconds: 60 * 60 * 24 * 180,
+                      },
+                      cacheableResponse: {
+                        statuses: [200],
+                      },
+                    },
+                  },
+                  {
+                    urlPattern: /^https?:\/\/.*\.(?:png|jpe?g|webp|gif|svg|avif)(\?.*)?$/i,
+                    handler: 'CacheFirst',
+                    options: {
+                      cacheName: 'external-images-cache',
+                      expiration: {
+                        maxEntries: 60,
+                        maxAgeSeconds: 60 * 60 * 24 * 90,
                       },
                       cacheableResponse: {
                         statuses: [200],

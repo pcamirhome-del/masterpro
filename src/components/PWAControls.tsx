@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Smartphone, WifiOff, X } from 'lucide-react';
+import { Download, RefreshCw, Smartphone, WifiOff, X } from 'lucide-react';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -156,6 +156,38 @@ export const OfflineIndicator: React.FC = () => {
     >
       <WifiOff className="h-4 w-4 text-amber-300 shrink-0" />
       <span>وضع عدم الاتصال — المحرر يعمل محلياً 100%</span>
+    </div>
+  );
+};
+
+export const PWAUpdateToast: React.FC = () => {
+  const [updated, setUpdated] = useState(false);
+
+  useEffect(() => {
+    const onUpdated = () => setUpdated(true);
+    window.addEventListener('qascut:pwa-updated', onUpdated);
+    return () => {
+      window.removeEventListener('qascut:pwa-updated', onUpdated);
+    };
+  }, []);
+
+  if (!updated) return null;
+
+  return (
+    <div
+      role="status"
+      className="fixed bottom-4 right-3 z-50 flex items-center gap-2.5 rounded-xl border border-sky-400/40 bg-[#071530]/95 px-3.5 py-2.5 text-xs font-medium text-sky-100 shadow-xl backdrop-blur-md"
+    >
+      <RefreshCw className="h-4 w-4 text-sky-400 shrink-0" />
+      <span>تم تنزيل أحدث نسخة من التطبيق وتفعيلها محلياً</span>
+      <button
+        type="button"
+        onClick={() => setUpdated(false)}
+        aria-label="إغلاق إشعار التحديث"
+        className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg text-slate-300 hover:bg-white/10"
+      >
+        <X className="h-4 w-4" />
+      </button>
     </div>
   );
 };

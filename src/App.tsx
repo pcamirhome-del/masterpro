@@ -15,10 +15,10 @@ import { CaptionsPanel } from './components/panels/CaptionsPanel';
 import { EditColorPanel } from './components/panels/EditColorPanel';
 import { ExportPanel } from './components/panels/ExportPanel';
 import { SilenceCutterPanel } from './components/panels/SilenceCutterPanel';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
+import { OfflineIndicator, PWAInstallButton, PWAUpdateToast } from './components/PWAControls';
 import { MultiTrackTimeline } from './components/timeline/MultiTrackTimeline';
 import { formatTimecode, VideoPreview } from './components/VideoPreview';
-import { db } from './db/localHistory';
+import { db, subscribeProjectSync } from './db/localHistory';
 import { useEditorStore } from './store/editorStore';
 
 export default function App() {
@@ -37,11 +37,19 @@ export default function App() {
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [syncTick, setSyncTick] = useState(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = subscribeProjectSync(() => {
+      setSyncTick((n) => n + 1);
+    });
+    return unsubscribe;
+  }, []);
 
   const savedProjects = useLiveQuery(
     () => db.projects.orderBy('updatedAt').reverse().toArray(),
-    []
+    [syncTick]
   );
 
   // Ensure any Blob URL is revoked if app unmounts
@@ -300,6 +308,7 @@ export default function App() {
 
       <LocalHistoryDrawer open={historyOpen} onClose={() => setHistoryOpen(false)} />
       <OfflineIndicator />
+      <PWAUpdateToast />
     </div>
   );
 }
